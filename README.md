@@ -61,6 +61,17 @@ documind/
 | Chunking | Fixed-size, 400 tok, 50 overlap | Debuggable baseline; revisit in Week 2 |
 | Framework | Streamlit | Fastest path to a shareable demo UI |
 
+Phase 1
 ![alt text](image-1.png)
 
 ![alt text](image-2.png)
+
+Phase 2
+
+![alt text](image-3.png)
+
+![alt text](image-5.png)
+
+![alt text](image-4.png)
+
+![alt text](image-6.png)
