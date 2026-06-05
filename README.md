@@ -68,6 +68,15 @@ Phase 1
 
 Phase 2
 
+# Terminal 1
+redis-server
+
+# Terminal 2 — inside documind, venv active
+python -m celery -A phases.phase2_async.worker worker --loglevel=info
+
+# Terminal 3 — inside documind, venv active
+streamlit run ui/app.py
+
 ![alt text](image-3.png)
 
 ![alt text](image-5.png)
@@ -75,3 +84,22 @@ Phase 2
 ![alt text](image-4.png)
 
 ![alt text](image-6.png)
+
+
+Phase 3
+
+![alt text](image-7.png)
+
+![alt text](image-8.png)
+
+Phase 4
+
+![alt text](image-9.png)
+
+changed  ui
+
+![alt text](image-10.png)
+![alt text](image-11.png)
+![alt text](image-12.png)
+![alt text](image-13.png)
+![alt text](image-14.png)

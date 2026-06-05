@@ -1,6 +1,6 @@
 """
 core/pipeline.py
-Orchestrator — Phase 1 (sync) + Phase 2 (async) + Phase 3 (hardening)
+Orchestrator — Phase 1 + Phase 2 + Phase 3 + Phase 4
 """
 
 from __future__ import annotations
@@ -12,8 +12,10 @@ from pathlib import Path
 from core.ingestion    import ingest_pdf
 from core.embeddings   import embed_chunks, embed_query
 from core.vector_store import upsert_chunks, query_index, delete_document, get_index_stats
-from core.generation   import generate_answer
+from core.generation   import generate_answer, LLM_MODEL, SYSTEM_PROMPT, USER_TEMPLATE, _build_context_block
 
+
+# ── Feature detection ─────────────────────────────────────────────────────────
 
 def _async_available() -> bool:
     try:
@@ -26,9 +28,18 @@ def _phase3_available() -> bool:
     try:
         from phases.phase3_hard.guardrails import check_input  # noqa
         return True
-    except ImportError:
+    except Exception:
         return False
 
+def _phase4_available() -> bool:
+    try:
+        from phases.phase4_obs.tracker import track_llm_call  # noqa
+        return True
+    except Exception:
+        return False
+
+
+# ── Result models ─────────────────────────────────────────────────────────────
 
 @dataclass
 class IngestResult:
@@ -58,6 +69,7 @@ def ingest_document(
     progress_callback=None,
 ) -> IngestResult:
     pdf_path = Path(pdf_path)
+    t0 = time.time()
     try:
         if progress_callback: progress_callback("Extracting & chunking PDF...", 0.10)
         chunks = ingest_pdf(pdf_path, chunk_size, chunk_overlap)
@@ -71,12 +83,25 @@ def ingest_document(
         if progress_callback: progress_callback("Done.", 1.0)
 
         pages = sorted(set(c.page_num for c in chunks))
-        return IngestResult(
+        result = IngestResult(
             doc_name=pdf_path.stem,
             chunk_count=len(chunks),
             page_count=len(pages),
             total_tokens=sum(c.token_count for c in chunks),
         )
+
+        # Phase 4: log ingestion
+        if _phase4_available():
+            from phases.phase4_obs.tracker import track_ingestion
+            track_ingestion(
+                doc_name=result.doc_name,
+                chunk_count=result.chunk_count,
+                page_count=result.page_count,
+                total_tokens=result.total_tokens,
+                duration_ms=(time.time() - t0) * 1000,
+            )
+        return result
+
     except Exception as e:
         return IngestResult(doc_name=pdf_path.stem, chunk_count=0,
                             page_count=0, total_tokens=0, status="error", error=str(e))
@@ -95,7 +120,7 @@ def get_ingest_status(job_id: str):
     return get_job_status(job_id)
 
 
-# ── Phase 3: Query with guardrails + cache + eval ─────────────────────────────
+# ── Query pipeline (Phase 1 + 3 + 4) ─────────────────────────────────────────
 
 def query_document(
     question: str,
@@ -103,23 +128,12 @@ def query_document(
     stream: bool = True,
     filter_doc: str | None = None,
 ):
-    """
-    Query pipeline with Phase 3 hardening:
-      1. Guardrails: check + sanitize input
-      2. Semantic cache: return cached answer if similar query seen before
-      3. Retrieve + generate
-      4. Guardrails: validate output grounding
-      5. Cache: store new answer
-      6. Evaluation: log metrics + check drift
-    """
     t0 = time.time()
     question = question.strip()
     if not question:
         raise ValueError("Question cannot be empty.")
 
-    cache_hit = False
-
-    # ── Phase 3: Guardrails input check ──────────────────────────────────────
+    # ── Phase 3: guardrails input ─────────────────────────────────────────────
     if _phase3_available():
         from phases.phase3_hard.guardrails import check_input, GuardrailError
         try:
@@ -129,60 +143,74 @@ def query_document(
                 def _blocked():
                     yield f"🚫 **Blocked:** {e.reason}"
                 return _blocked(), []
-            else:
-                return QueryResult(
-                    answer=f"🚫 Blocked: {e.reason}",
-                    sources=[], query=question, top_k=top_k,
-                )
+            return QueryResult(answer=f"🚫 Blocked: {e.reason}",
+                               sources=[], query=question, top_k=top_k)
 
     # Embed query
     q_embedding = embed_query(question)
 
-    # ── Phase 3: Semantic cache lookup ────────────────────────────────────────
+    # ── Phase 3: semantic cache ───────────────────────────────────────────────
     if _phase3_available() and _async_available():
         try:
             from phases.phase3_hard.cache import SemanticCache
-            cache = SemanticCache()
-            cached = cache.lookup(q_embedding)
+            cached = SemanticCache().lookup(q_embedding)
             if cached:
-                cache_hit = True
                 latency_ms = (time.time() - t0) * 1000
-                _log_metrics(question, cached["answer"], [], latency_ms, cache_hit=True)
-
+                _log_phase3(question, cached["answer"], [], latency_ms, cache_hit=True)
+                # Phase 4: log cache hit
+                if _phase4_available():
+                    from phases.phase4_obs.tracker import track_llm_call
+                    track_llm_call(messages=[], answer=cached["answer"], model=LLM_MODEL,
+                                   latency_ms=latency_ms, cache_hit=True, question=question)
                 if stream:
                     def _cached_gen():
                         yield cached["answer"]
                         yield f"\n\n*⚡ Cache hit (similarity: {cached['score']})*"
                     return _cached_gen(), []
-                else:
-                    return QueryResult(
-                        answer=cached["answer"], sources=[],
-                        query=question, top_k=top_k,
-                        cache_hit=True, latency_ms=latency_ms,
-                    )
+                return QueryResult(answer=cached["answer"], sources=[],
+                                   query=question, top_k=top_k, cache_hit=True,
+                                   latency_ms=latency_ms)
         except Exception:
-            pass  # cache failure is non-fatal
+            pass
 
     # ── Retrieve ──────────────────────────────────────────────────────────────
+    t_ret = time.time()
     sources = query_index(q_embedding, top_k=top_k, filter_doc=filter_doc)
+    ret_ms  = (time.time() - t_ret) * 1000
+
+    # Phase 4: log retrieval
+    if _phase4_available():
+        from phases.phase4_obs.tracker import track_retrieval
+        track_retrieval(sources, ret_ms)
+
+    # Build messages for token tracking
+    context_block = _build_context_block(sources)
+    user_message  = USER_TEMPLATE.format(context_block=context_block, question=question)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user",   "content": user_message},
+    ]
 
     # ── Generate ──────────────────────────────────────────────────────────────
     if stream:
         def _stream_with_hooks():
+            t_gen = time.time()
             full_answer = ""
             for delta in generate_answer(question, sources, stream=True):
                 full_answer += delta
                 yield delta
 
-            # Phase 3: output guardrail + cache store + eval log (after stream)
+            gen_ms = (time.time() - t_gen) * 1000
+
+            # Phase 3: output guardrail
             if _phase3_available():
                 try:
                     from phases.phase3_hard.guardrails import check_output
                     checked = check_output(full_answer, sources)
-                    # If check_output added a warning, yield it
                     warning = checked[len(full_answer):]
                     if warning:
                         yield warning
+                        full_answer = checked
                 except Exception:
                     pass
 
@@ -193,61 +221,63 @@ def query_document(
                 except Exception:
                     pass
 
-                latency_ms = (time.time() - t0) * 1000
-                _log_metrics(question, full_answer, sources, latency_ms, cache_hit=False)
+                _log_phase3(question, full_answer, sources,
+                            (time.time() - t0) * 1000, cache_hit=False)
+
+            # Phase 4: log LLM call
+            if _phase4_available():
+                from phases.phase4_obs.tracker import track_llm_call
+                track_llm_call(messages=messages, answer=full_answer, model=LLM_MODEL,
+                               latency_ms=gen_ms, cache_hit=False, question=question)
 
         return _stream_with_hooks(), sources
 
     else:
-        answer = generate_answer(question, sources, stream=False)
+        t_gen   = time.time()
+        answer  = generate_answer(question, sources, stream=False)
+        gen_ms  = (time.time() - t_gen) * 1000
 
-        # Phase 3: output guardrail
         if _phase3_available():
             try:
                 from phases.phase3_hard.guardrails import check_output
                 answer = check_output(answer, sources)
             except Exception:
                 pass
-
             try:
                 if _async_available():
                     from phases.phase3_hard.cache import SemanticCache
                     SemanticCache().store(q_embedding, question, answer)
             except Exception:
                 pass
+            _log_phase3(question, answer, sources,
+                        (time.time() - t0) * 1000, cache_hit=False)
 
-        latency_ms = (time.time() - t0) * 1000
-        _log_metrics(question, answer, sources, latency_ms, cache_hit=False)
+        if _phase4_available():
+            from phases.phase4_obs.tracker import track_llm_call
+            track_llm_call(messages=messages, answer=answer, model=LLM_MODEL,
+                           latency_ms=gen_ms, cache_hit=False, question=question)
 
-        return QueryResult(
-            answer=answer, sources=sources,
-            query=question, top_k=top_k,
-            cache_hit=False, latency_ms=latency_ms,
-        )
+        return QueryResult(answer=answer, sources=sources, query=question, top_k=top_k,
+                           cache_hit=False, latency_ms=(time.time() - t0) * 1000)
 
 
-# ── Eval helper ───────────────────────────────────────────────────────────────
+# ── Internal helpers ──────────────────────────────────────────────────────────
 
-def _log_metrics(question, answer, sources, latency_ms, cache_hit):
+def _log_phase3(question, answer, sources, latency_ms, cache_hit):
     try:
-        from phases.phase3_hard.evaluation import (
-            log_query, score_faithfulness, QueryMetrics
-        )
-        import time as _t
+        from phases.phase3_hard.evaluation import log_query, score_faithfulness, QueryMetrics
         avg_score = (sum(s.get("score", 0) for s in sources) / len(sources)) if sources else 0.0
-        metrics = QueryMetrics(
-            question=question,
-            answer=answer[:500],
+        log_query(QueryMetrics(
+            question=question, answer=answer[:500],
             retrieved_chunks=len(sources),
             retrieval_score=round(avg_score, 4),
             faithfulness=score_faithfulness(answer, sources),
             latency_ms=round(latency_ms, 1),
             cache_hit=cache_hit,
-            timestamp=_t.time(),
-        )
-        log_query(metrics)
+            timestamp=time.time(),
+        ))
     except Exception:
-        pass  # eval logging is never fatal
+        pass
 
 
 # ── Utilities ─────────────────────────────────────────────────────────────────
@@ -263,3 +293,6 @@ def async_available() -> bool:
 
 def phase3_available() -> bool:
     return _phase3_available()
+
+def phase4_available() -> bool:
+    return _phase4_available()
