@@ -1,3 +1,5 @@
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/a50139ab-c524-40e9-b7cb-8dc224a992bd" />
+
 # DocuMind — Production RAG Engineer
 
 Enterprise document assistant built across 4 phases.
